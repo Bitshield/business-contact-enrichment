@@ -26,13 +26,17 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Install dependencies (puppeteer + bundled Chromium)
+        run: npm install --no-audit --no-fund
+
       - name: Run enrichment crawl for this shard
         env:
           SHARD_FILE: shards/shard_${{ matrix.shard }}.csv
           OUTPUT_FILE: results/shard_${{ matrix.shard }}.csv
           ENRICH_CONCURRENCY: '40'
-          TIME_BUDGET_MINUTES: '320'
-        run: timeout 19800 node enrich-worker.mjs || true
+          HEADLESS_CONCURRENCY: '5'
+          TIME_BUDGET_MINUTES: '310'
+        run: timeout 19200 node enrich-worker.mjs || true
 
       - name: Commit and push results
         if: always()

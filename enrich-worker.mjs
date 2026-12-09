@@ -1,10 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import puppeteer from 'puppeteer';
 
 // Standalone, self-contained version of the enrichment crawler (no
 // dependency on the main app's build) for running as parallel GitHub
 // Actions matrix jobs, one per data shard.
+//
+// Two passes:
+//  1. Fast plain-fetch pass (all candidates, high concurrency).
+//  2. Headless-browser fallback, ONLY for sites pass 1 detected as an
+//     empty JS-rendered shell (React/Next/Vue/etc) with no email/phone
+//     found — far fewer sites, so low concurrency there is fine.
 
 const SHARD_FILE = process.env.SHARD_FILE;
 const OUTPUT_FILE = process.env.OUTPUT_FILE;
@@ -14,14 +21,18 @@ if (!SHARD_FILE || !OUTPUT_FILE) {
 }
 
 const CONCURRENCY = Number(process.env.ENRICH_CONCURRENCY || 40);
+const HEADLESS_CONCURRENCY = Number(process.env.HEADLESS_CONCURRENCY || 5);
 const FETCH_TIMEOUT_MS = 12_000;
+const HEADLESS_TIMEOUT_MS = 20_000;
 const MAX_PAGES_PER_BUSINESS = 10;
+const HEADLESS_MAX_PAGES_PER_BUSINESS = 4;
 const USER_AGENT = 'Mozilla/5.0 (compatible; LoopDiscoveryBot/1.0; +newsletter discovery contact lookup)';
 // Stop picking up new work after this many minutes so there's time left in
 // the job to flush output and let the workflow commit it before GitHub's
 // 6-hour hard job limit kills the runner mid-write.
-const TIME_BUDGET_MS = Number(process.env.TIME_BUDGET_MINUTES || 330) * 60_000;
+const TIME_BUDGET_MS = Number(process.env.TIME_BUDGET_MINUTES || 320) * 60_000;
 const startTime = Date.now();
+function timeLeft() { return TIME_BUDGET_MS - (Date.now() - startTime); }
 
 process.on('unhandledRejection', (reason) => console.log(`[FATAL] unhandledRejection: ${reason?.stack ?? reason}`));
 process.on('uncaughtException', (err) => console.log(`[FATAL] uncaughtException: ${err?.stack ?? err}`));
@@ -112,6 +123,20 @@ function discoverCandidateLinks(html, baseUrl) {
   return [...new Set(found)];
 }
 
+// Detects an empty client-side-rendered shell (React/Next/Vue/Angular/etc):
+// almost no visible text, but telltale framework mount-point markers —
+// plain fetch() never runs the JavaScript that would fill this in.
+const JS_SHELL_MARKERS = /id=["']__next["']|id=["']root["']|id=["']app["']|__NUXT__|ng-version|data-reactroot|__NEXT_DATA__|data-v-app/i;
+function looksLikeJsShell(html) {
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text.length < 200 && JS_SHELL_MARKERS.test(html);
+}
+
 const META_REFRESH_PATTERN = /<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["']?[^"'>]*url=([^"'>\s]+)/i;
 
 async function fetchOnce(url) {
@@ -144,6 +169,7 @@ async function fetchPage(url, depth = 0) {
   }
 }
 
+/** Pass 1: plain fetch. Returns the contact info found plus whether the homepage looked like an empty JS shell (signal to try pass 2). */
 async function crawlBusiness(websiteUrl) {
   let base;
   try { base = new URL(websiteUrl); } catch { return {}; }
@@ -151,6 +177,7 @@ async function crawlBusiness(websiteUrl) {
   const result = {};
   const visited = new Set();
   const queue = [base.toString()];
+  let shellDetected = false;
 
   while (queue.length > 0 && visited.size < MAX_PAGES_PER_BUSINESS) {
     const next = queue.shift();
@@ -158,6 +185,82 @@ async function crawlBusiness(websiteUrl) {
     visited.add(next);
 
     const page = await fetchPage(next);
+    if (!page) continue;
+
+    if (visited.size === 1 && looksLikeJsShell(page.html)) shellDetected = true;
+
+    const pageBase = new URL(page.finalUrl);
+    const info = extractFromHtml(page.html);
+    result.email ??= info.email;
+    result.phone ??= info.phone;
+    result.facebook ??= info.facebook;
+    result.instagram ??= info.instagram;
+    result.tiktok ??= info.tiktok;
+    result.linkedin ??= info.linkedin;
+    result.twitter ??= info.twitter;
+
+    if (result.email && result.phone) break;
+
+    if (visited.size === 1) {
+      for (const link of discoverCandidateLinks(page.html, pageBase)) {
+        if (!visited.has(link)) queue.push(link);
+      }
+      for (const path_ of FIXED_PATHS) {
+        try { queue.push(new URL(path_, pageBase).toString()); } catch { /* skip */ }
+      }
+    }
+  }
+  return { result, shellDetected };
+}
+
+// ---- pass 2: headless browser fallback, only for JS-shell sites ----
+
+let browserPromise;
+function getBrowser() {
+  browserPromise ??= puppeteer.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+  });
+  return browserPromise;
+}
+
+async function renderOnce(url) {
+  let page;
+  try {
+    const browser = await getBrowser();
+    page = await browser.newPage();
+    await page.setUserAgent(USER_AGENT);
+    await page.setRequestInterception(true);
+    page.on('request', (req) => {
+      // Images/fonts/media don't affect contact-info extraction and only slow the render down.
+      if (['image', 'font', 'media'].includes(req.resourceType())) req.abort();
+      else req.continue();
+    });
+    await page.goto(url, { waitUntil: 'networkidle2', timeout: HEADLESS_TIMEOUT_MS });
+    const html = await page.content();
+    return { html, finalUrl: page.url() };
+  } catch {
+    return undefined;
+  } finally {
+    if (page) await page.close().catch(() => {});
+  }
+}
+
+/** Pass 2: real headless Chrome render for sites pass 1 flagged as an empty JS shell. Homepage plus a couple of discovered contact links, same extraction logic as pass 1 applied to the RENDERED html. */
+async function crawlBusinessHeadless(websiteUrl, partial) {
+  let base;
+  try { base = new URL(websiteUrl); } catch { return partial; }
+
+  const result = { ...partial };
+  const visited = new Set();
+  const queue = [base.toString()];
+
+  while (queue.length > 0 && visited.size < HEADLESS_MAX_PAGES_PER_BUSINESS) {
+    const next = queue.shift();
+    if (visited.has(next)) continue;
+    visited.add(next);
+
+    const page = await renderOnce(next);
     if (!page) continue;
 
     const pageBase = new URL(page.finalUrl);
@@ -176,13 +279,12 @@ async function crawlBusiness(websiteUrl) {
       for (const link of discoverCandidateLinks(page.html, pageBase)) {
         if (!visited.has(link)) queue.push(link);
       }
-      for (const path of FIXED_PATHS) {
-        try { queue.push(new URL(path, pageBase).toString()); } catch { /* skip */ }
-      }
     }
   }
   return result;
 }
+
+// ---- in-flight de-dup + per-process result cache, keyed by the FULL URL ----
 
 const resultCache = new Map();
 const inFlightByUrl = new Map();
@@ -236,6 +338,14 @@ function shortDomain(url) {
 
 const OUTPUT_HEADER = 'fsq_place_id,found_email,found_phone,found_facebook,found_instagram,found_tiktok,found_linkedin,found_twitter';
 
+function writeRow(out, fsqPlaceId, info) {
+  out.write([
+    csvField(fsqPlaceId), csvField(info.email ?? ''), csvField(info.phone ?? ''),
+    csvField(info.facebook ?? ''), csvField(info.instagram ?? ''), csvField(info.tiktok ?? ''),
+    csvField(info.linkedin ?? ''), csvField(info.twitter ?? ''),
+  ].join(',') + '\n');
+}
+
 async function main() {
   const alreadyDone = new Set();
   if (fs.existsSync(OUTPUT_FILE)) {
@@ -257,14 +367,15 @@ async function main() {
   const input = readline.createInterface({ input: fs.createReadStream(SHARD_FILE), crlfDelay: Infinity });
   const iterator = input[Symbol.asyncIterator]();
   let headerSkipped = false;
-  let timeUp = false;
 
   let processed = 0, emailsFound = 0, phonesFound = 0, socialsFound = 0, errors = 0;
+  let shellsQueued = 0, shellsRecovered = 0;
   const t0 = Date.now();
+  const needsHeadless = [];
 
   async function nextCandidate() {
     while (true) {
-      if (Date.now() - startTime > TIME_BUDGET_MS) { timeUp = true; return undefined; }
+      if (timeLeft() <= 0) return undefined;
       const { value: line, done } = await iterator.next();
       if (done) return undefined;
       if (!headerSkipped) { headerSkipped = true; continue; }
@@ -275,47 +386,100 @@ async function main() {
     }
   }
 
-  async function worker() {
+  async function fastWorker() {
     while (true) {
       const candidate = await nextCandidate();
       if (!candidate) return;
       const { fsqPlaceId, website } = candidate;
 
       let info = {};
+      let shellDetected = false;
       try {
-        info = await crawlBusinessDeduped(website);
+        const r = await crawlBusinessDeduped(website);
+        info = r.result;
+        shellDetected = r.shellDetected;
       } catch (err) {
         errors++;
         console.log(`[ERROR] ${shortDomain(website)} -> ${err?.message ?? err}`);
+      }
+
+      if (shellDetected && !(info.email && info.phone)) {
+        shellsQueued++;
+        needsHeadless.push({ fsqPlaceId, website, info });
+        continue; // written later, after pass 2
       }
 
       processed++;
       if (info.email) emailsFound++;
       if (info.phone) phonesFound++;
       if (info.facebook || info.instagram || info.tiktok || info.linkedin || info.twitter) socialsFound++;
-
-      out.write([
-        csvField(fsqPlaceId), csvField(info.email ?? ''), csvField(info.phone ?? ''),
-        csvField(info.facebook ?? ''), csvField(info.instagram ?? ''), csvField(info.tiktok ?? ''),
-        csvField(info.linkedin ?? ''), csvField(info.twitter ?? ''),
-      ].join(',') + '\n');
+      writeRow(out, fsqPlaceId, info);
 
       if (processed % 2000 === 0) {
         const elapsedMin = (Date.now() - t0) / 60000;
         console.log(
-          `--- progress: ${processed.toLocaleString()} processed | ${emailsFound.toLocaleString()} emails | ` +
-          `${phonesFound.toLocaleString()} phones | ${socialsFound.toLocaleString()} w/social | ${errors.toLocaleString()} errors | ` +
-          `${(processed / elapsedMin).toFixed(0)}/min | ${elapsedMin.toFixed(1)}m elapsed ---`,
+          `--- pass1 progress: ${processed.toLocaleString()} done | ${emailsFound.toLocaleString()} emails | ` +
+          `${phonesFound.toLocaleString()} phones | ${socialsFound.toLocaleString()} w/social | ${shellsQueued.toLocaleString()} queued for headless | ` +
+          `${errors.toLocaleString()} errors | ${(processed / elapsedMin).toFixed(0)}/min | ${elapsedMin.toFixed(1)}m elapsed ---`,
         );
       }
     }
   }
 
-  console.log(`Starting shard crawl: file=${SHARD_FILE} concurrency=${CONCURRENCY} time_budget=${(TIME_BUDGET_MS / 60000).toFixed(0)}m`);
-  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+  console.log(`Starting shard crawl (pass 1: plain fetch): file=${SHARD_FILE} concurrency=${CONCURRENCY} time_budget=${(TIME_BUDGET_MS / 60000).toFixed(0)}m`);
+  await Promise.all(Array.from({ length: CONCURRENCY }, fastWorker));
+  console.log(`Pass 1 done: processed=${processed} queued_for_headless=${shellsQueued} time_left=${(timeLeft() / 60000).toFixed(1)}m`);
 
+  // Pass 2: headless render, only for JS-shell sites, only if time remains.
+  if (needsHeadless.length > 0 && timeLeft() > 60_000) {
+    console.log(`Starting pass 2 (headless browser) for ${needsHeadless.length.toLocaleString()} JS-shell sites, concurrency=${HEADLESS_CONCURRENCY}...`);
+    let headlessIdx = 0;
+    async function headlessWorker() {
+      while (true) {
+        if (timeLeft() <= 30_000) return;
+        const i = headlessIdx++;
+        if (i >= needsHeadless.length) return;
+        const { fsqPlaceId, website, info: partial } = needsHeadless[i];
+
+        let info = partial;
+        try {
+          info = await crawlBusinessHeadless(website, partial);
+          if (info.email || info.phone) shellsRecovered++;
+        } catch (err) {
+          errors++;
+          console.log(`[ERROR headless] ${shortDomain(website)} -> ${err?.message ?? err}`);
+        }
+
+        processed++;
+        if (info.email) emailsFound++;
+        if (info.phone) phonesFound++;
+        if (info.facebook || info.instagram || info.tiktok || info.linkedin || info.twitter) socialsFound++;
+        writeRow(out, fsqPlaceId, info);
+
+        if ((i + 1) % 200 === 0) {
+          console.log(`--- pass2 progress: ${i + 1}/${needsHeadless.length} | ${shellsRecovered.toLocaleString()} recovered | time_left=${(timeLeft() / 60000).toFixed(1)}m ---`);
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: HEADLESS_CONCURRENCY }, headlessWorker));
+
+    // Anything left unprocessed (ran out of time) still needs a row written
+    // so it isn't silently dropped -- falls back to its pass-1 partial info.
+    for (let i = headlessIdx; i < needsHeadless.length; i++) {
+      const { fsqPlaceId, info } = needsHeadless[i];
+      processed++;
+      writeRow(out, fsqPlaceId, info);
+    }
+  } else {
+    for (const { fsqPlaceId, info } of needsHeadless) {
+      processed++;
+      writeRow(out, fsqPlaceId, info);
+    }
+  }
+
+  if (browserPromise) await (await browserPromise).close().catch(() => {});
   out.end();
-  console.log(`DONE: timeUp=${timeUp} processed=${processed} emailsFound=${emailsFound} phonesFound=${phonesFound} socialsFound=${socialsFound} errors=${errors}`);
+  console.log(`DONE: processed=${processed} emailsFound=${emailsFound} phonesFound=${phonesFound} socialsFound=${socialsFound} shellsQueued=${shellsQueued} shellsRecovered=${shellsRecovered} errors=${errors}`);
 }
 
 main()
