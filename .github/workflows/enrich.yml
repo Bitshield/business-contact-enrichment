@@ -48,13 +48,44 @@ jobs:
           TIME_BUDGET_MINUTES: '35'
           NODE_OPTIONS: '--max-old-space-size=6144'
         run: |
+          git config user.name "enrichment-bot"
+          git config user.email "actions@users.noreply.github.com"
+
+          commit_and_push() {
+            git add results/shard_${{ matrix.shard }}.csv
+            if git diff --cached --quiet; then
+              echo "no changes to commit this cycle"
+              return 0
+            fi
+            git commit -m "Update shard ${{ matrix.shard }} results"
+            for i in 1 2 3 4 5 6; do
+              git rebase --abort 2>/dev/null || true
+              git fetch origin main
+              if git rebase origin/main && git push origin HEAD:main; then
+                echo "pushed successfully"
+                return 0
+              fi
+              echo "push failed, retrying ($i)..."
+              sleep $(( (RANDOM % 20) + 5 ))
+            done
+            echo "::error::Failed to push shard ${{ matrix.shard }} results after all retries -- this cycle's progress was NOT saved"
+            git rebase --abort 2>/dev/null || true
+            return 1
+          }
+
+          # Commits after EVERY restart cycle (not just once at the very
+          # end of the ~305min job) -- confirmed live that a single
+          # end-of-job commit meant hours could pass with zero visible
+          # progress or safety net; this way at most one ~35min cycle's
+          # work is ever at risk if the job gets killed mid-cycle.
           DEADLINE=$(( $(date +%s) + 18300 ))
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             node enrich-worker.mjs
-            echo "enrich-worker.mjs exited with code $? -- restarting if time remains"
+            echo "enrich-worker.mjs exited with code $? -- committing progress"
+            commit_and_push || true
           done
 
-      - name: Commit and push results
+      - name: Final safety-net commit
         if: always()
         run: |
           git config user.name "enrichment-bot"
@@ -64,7 +95,7 @@ jobs:
             echo "no changes to commit"
             exit 0
           fi
-          git commit -m "Update shard ${{ matrix.shard }} results"
+          git commit -m "Update shard ${{ matrix.shard }} results (final)"
           for i in 1 2 3 4 5 6; do
             git rebase --abort 2>/dev/null || true
             git fetch origin main
@@ -75,6 +106,6 @@ jobs:
             echo "push failed, retrying ($i)..."
             sleep $(( (RANDOM % 20) + 5 ))
           done
-          echo "::error::Failed to push shard ${{ matrix.shard }} results after all retries -- this run's progress was NOT saved"
+          echo "::error::Failed to push shard ${{ matrix.shard }} final results after all retries"
           git rebase --abort 2>/dev/null || true
           exit 1
