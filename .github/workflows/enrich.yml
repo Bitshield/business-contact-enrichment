@@ -43,7 +43,7 @@ jobs:
           # actual host memory was exhausted. Leaves ~1GB headroom for
           # the OS + git + (later) Chromium.
           NODE_OPTIONS: '--max-old-space-size=6144'
-        run: timeout 19200 node enrich-worker.mjs; echo "node exit code: $?"
+        run: timeout 19200 node enrich-worker.mjs
 
       - name: Commit and push results
         if: always()
