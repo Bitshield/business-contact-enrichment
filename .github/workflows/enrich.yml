@@ -36,7 +36,14 @@ jobs:
           ENRICH_CONCURRENCY: '40'
           HEADLESS_CONCURRENCY: '5'
           TIME_BUDGET_MINUTES: '310'
-        run: timeout 19200 node enrich-worker.mjs || true
+          # GitHub's standard Linux runners have 7GB RAM; Node's own
+          # auto-detected heap ceiling was well under that, so a
+          # multi-hour run crashed with "JavaScript heap out of memory"
+          # (confirmed live on shards 00 and 02's first run) well before
+          # actual host memory was exhausted. Leaves ~1GB headroom for
+          # the OS + git + (later) Chromium.
+          NODE_OPTIONS: '--max-old-space-size=6144'
+        run: timeout 19200 node enrich-worker.mjs; echo "node exit code: $?"
 
       - name: Commit and push results
         if: always()

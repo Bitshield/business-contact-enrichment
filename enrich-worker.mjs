@@ -26,6 +26,10 @@ const FETCH_TIMEOUT_MS = 12_000;
 const HEADLESS_TIMEOUT_MS = 20_000;
 const MAX_PAGES_PER_BUSINESS = 10;
 const HEADLESS_MAX_PAGES_PER_BUSINESS = 4;
+// Safety-net cap on the pass-1 -> pass-2 handoff queue, independent of how
+// well the shell-detection heuristic performs on real data (see the
+// fastWorker loop below).
+const MAX_HEADLESS_QUEUE = Number(process.env.MAX_HEADLESS_QUEUE || 100_000);
 const USER_AGENT = 'Mozilla/5.0 (compatible; LoopDiscoveryBot/1.0; +newsletter discovery contact lookup)';
 // Stop picking up new work after this many minutes so there's time left in
 // the job to flush output and let the workflow commit it before GitHub's
@@ -126,7 +130,17 @@ function discoverCandidateLinks(html, baseUrl) {
 // Detects an empty client-side-rendered shell (React/Next/Vue/Angular/etc):
 // almost no visible text, but telltale framework mount-point markers —
 // plain fetch() never runs the JavaScript that would fill this in.
-const JS_SHELL_MARKERS = /id=["']__next["']|id=["']root["']|id=["']app["']|__NUXT__|ng-version|data-reactroot|__NEXT_DATA__|data-v-app/i;
+//
+// `id="root"` / `id="app"` alone are NOT in here even though both
+// frameworks use them — those two id names are extremely generic
+// (countless ordinary, non-SPA pages happen to use the same id for an
+// unrelated div), and including them caused a huge false-positive rate
+// confirmed live: on the first real run, so many pages got incorrectly
+// queued for the headless pass that the in-memory queue itself caused
+// shards 00 and 02 to crash with "JavaScript heap out of memory" before
+// pass 1 even finished. Every pattern below is specific enough to a real
+// JS framework that a false match is very unlikely.
+const JS_SHELL_MARKERS = /__NEXT_DATA__|__NUXT__|ng-version=|data-reactroot|data-v-app|window\.__remixContext|__sveltekit/i;
 function looksLikeJsShell(html) {
   const text = html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -403,7 +417,13 @@ async function main() {
         console.log(`[ERROR] ${shortDomain(website)} -> ${err?.message ?? err}`);
       }
 
-      if (shellDetected && !(info.email && info.phone)) {
+      // Hard cap as a safety net on top of the tightened heuristic above —
+      // whatever the false-positive rate turns out to be on real-world
+      // data, this bounds memory instead of trusting the detector alone
+      // (that trust is exactly what crashed shards 00/02's first run).
+      // Past the cap, a shell-flagged site just keeps its pass-1 partial
+      // result instead of queuing for pass 2.
+      if (shellDetected && !(info.email && info.phone) && needsHeadless.length < MAX_HEADLESS_QUEUE) {
         shellsQueued++;
         needsHeadless.push({ fsqPlaceId, website, info });
         continue; // written later, after pass 2
