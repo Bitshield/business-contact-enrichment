@@ -1,0 +1,53 @@
+name: Enrich Contacts
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  enrich:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    concurrency:
+      group: enrich-shard-${{ matrix.shard }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['00','01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run enrichment crawl for this shard
+        env:
+          SHARD_FILE: shards/shard_${{ matrix.shard }}.csv
+          OUTPUT_FILE: results/shard_${{ matrix.shard }}.csv
+          ENRICH_CONCURRENCY: '40'
+          TIME_BUDGET_MINUTES: '320'
+        run: timeout 19800 node enrich-worker.mjs || true
+
+      - name: Commit and push results
+        if: always()
+        run: |
+          git config user.name "enrichment-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add results/shard_${{ matrix.shard }}.csv
+          if git diff --cached --quiet; then
+            echo "no changes to commit"
+            exit 0
+          fi
+          git commit -m "Update shard ${{ matrix.shard }} results"
+          for i in 1 2 3 4 5 6; do
+            git fetch origin main
+            git rebase origin/main && git push origin HEAD:main && break
+            echo "push failed, retrying ($i)..."
+            sleep $(( (RANDOM % 20) + 5 ))
+          done
