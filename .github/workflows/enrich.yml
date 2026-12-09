@@ -35,15 +35,24 @@ jobs:
           OUTPUT_FILE: results/shard_${{ matrix.shard }}.csv
           ENRICH_CONCURRENCY: '40'
           HEADLESS_CONCURRENCY: '5'
-          TIME_BUDGET_MINUTES: '310'
-          # GitHub's standard Linux runners have 7GB RAM; Node's own
-          # auto-detected heap ceiling was well under that, so a
-          # multi-hour run crashed with "JavaScript heap out of memory"
-          # (confirmed live on shards 00 and 02's first run) well before
-          # actual host memory was exhausted. Leaves ~1GB headroom for
-          # the OS + git + (later) Chromium.
+          # Lowered from 310 -- raising the heap ceiling alone did NOT fix
+          # the OOM crash (confirmed live: shard 03 still crashed at
+          # ~92min/26K rows with the raised limit, and its own headless
+          # queue was tiny (70 entries), so the leak is elsewhere --
+          # something in the plain-fetch path itself grows unbounded over
+          # a long-lived process, not yet root-caused). Self-restarting
+          # the process well before that point sidesteps it regardless of
+          # the exact source: each fresh process starts with a clean
+          # heap, and resumability (alreadyDone, read from OUTPUT_FILE)
+          # means a restart loses nothing but a few seconds of startup.
+          TIME_BUDGET_MINUTES: '35'
           NODE_OPTIONS: '--max-old-space-size=6144'
-        run: timeout 19200 node enrich-worker.mjs
+        run: |
+          DEADLINE=$(( $(date +%s) + 18300 ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            node enrich-worker.mjs
+            echo "enrich-worker.mjs exited with code $? -- restarting if time remains"
+          done
 
       - name: Commit and push results
         if: always()
@@ -57,8 +66,15 @@ jobs:
           fi
           git commit -m "Update shard ${{ matrix.shard }} results"
           for i in 1 2 3 4 5 6; do
+            git rebase --abort 2>/dev/null || true
             git fetch origin main
-            git rebase origin/main && git push origin HEAD:main && break
+            if git rebase origin/main && git push origin HEAD:main; then
+              echo "pushed successfully"
+              exit 0
+            fi
             echo "push failed, retrying ($i)..."
             sleep $(( (RANDOM % 20) + 5 ))
           done
+          echo "::error::Failed to push shard ${{ matrix.shard }} results after all retries -- this run's progress was NOT saved"
+          git rebase --abort 2>/dev/null || true
+          exit 1
