@@ -51,28 +51,6 @@ jobs:
           git config user.name "enrichment-bot"
           git config user.email "actions@users.noreply.github.com"
 
-          commit_and_push() {
-            git add results/shard_${{ matrix.shard }}.csv
-            if git diff --cached --quiet; then
-              echo "no changes to commit this cycle"
-              return 0
-            fi
-            git commit -m "Update shard ${{ matrix.shard }} results"
-            for i in 1 2 3 4 5 6; do
-              git rebase --abort 2>/dev/null || true
-              git fetch origin main
-              if git rebase origin/main && git push origin HEAD:main; then
-                echo "pushed successfully"
-                return 0
-              fi
-              echo "push failed, retrying ($i)..."
-              sleep $(( (RANDOM % 20) + 5 ))
-            done
-            echo "::error::Failed to push shard ${{ matrix.shard }} results after all retries -- this cycle's progress was NOT saved"
-            git rebase --abort 2>/dev/null || true
-            return 1
-          }
-
           # Commits after EVERY restart cycle (not just once at the very
           # end of the ~305min job) -- confirmed live that a single
           # end-of-job commit meant hours could pass with zero visible
@@ -92,7 +70,7 @@ jobs:
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             node enrich-worker.mjs && code=0 || code=$?
             echo "enrich-worker.mjs exited with code $code -- committing progress"
-            commit_and_push || true
+            bash commit-and-push.sh "${{ matrix.shard }}" "Update shard ${{ matrix.shard }} results" || true
           done
 
       - name: Final safety-net commit
@@ -100,22 +78,4 @@ jobs:
         run: |
           git config user.name "enrichment-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add results/shard_${{ matrix.shard }}.csv
-          if git diff --cached --quiet; then
-            echo "no changes to commit"
-            exit 0
-          fi
-          git commit -m "Update shard ${{ matrix.shard }} results (final)"
-          for i in 1 2 3 4 5 6; do
-            git rebase --abort 2>/dev/null || true
-            git fetch origin main
-            if git rebase origin/main && git push origin HEAD:main; then
-              echo "pushed successfully"
-              exit 0
-            fi
-            echo "push failed, retrying ($i)..."
-            sleep $(( (RANDOM % 20) + 5 ))
-          done
-          echo "::error::Failed to push shard ${{ matrix.shard }} final results after all retries"
-          git rebase --abort 2>/dev/null || true
-          exit 1
+          bash commit-and-push.sh "${{ matrix.shard }}" "Update shard ${{ matrix.shard }} results (final)"
