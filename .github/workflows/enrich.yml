@@ -78,10 +78,20 @@ jobs:
           # end-of-job commit meant hours could pass with zero visible
           # progress or safety net; this way at most one ~35min cycle's
           # work is ever at risk if the job gets killed mid-cycle.
+          # GitHub Actions runs this script under `bash -e`: a bare
+          # non-zero exit from ANY statement (not just the last one)
+          # aborts the whole script immediately, even inside a while loop
+          # body -- confirmed live that explicitly calling process.exit(1)
+          # on a crash (needed to fix the zombie-hang above) meant a
+          # single crash killed the ENTIRE restart loop instead of
+          # triggering a restart, exactly defeating the point of it. The
+          # `cmd && code=0 || code=$?` form below is the standard way to
+          # capture a real exit code without `set -e` ever seeing a
+          # bare failure.
           DEADLINE=$(( $(date +%s) + 18300 ))
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-            node enrich-worker.mjs
-            echo "enrich-worker.mjs exited with code $? -- committing progress"
+            node enrich-worker.mjs && code=0 || code=$?
+            echo "enrich-worker.mjs exited with code $code -- committing progress"
             commit_and_push || true
           done
 
