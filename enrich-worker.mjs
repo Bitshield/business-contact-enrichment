@@ -38,8 +38,23 @@ const TIME_BUDGET_MS = Number(process.env.TIME_BUDGET_MINUTES || 320) * 60_000;
 const startTime = Date.now();
 function timeLeft() { return TIME_BUDGET_MS - (Date.now() - startTime); }
 
-process.on('unhandledRejection', (reason) => console.log(`[FATAL] unhandledRejection: ${reason?.stack ?? reason}`));
-process.on('uncaughtException', (err) => console.log(`[FATAL] uncaughtException: ${err?.stack ?? err}`));
+// Explicit process.exit() in all three handlers below is deliberate and
+// load-bearing, not cleanup -- confirmed live that `process.exitCode = 1`
+// alone does NOT terminate the process while the heartbeat setInterval
+// (never cleared) keeps the event loop alive: a single rejected worker
+// inside Promise.all turned main() into a silent "zombie" that stayed
+// alive logging heartbeats for 3+ hours, never restarting, never
+// committing, until the job's own hard timeout eventually killed it from
+// outside. The whole self-restart mitigation depends on the process
+// actually exiting on any fatal error.
+process.on('unhandledRejection', (reason) => {
+  console.log(`[FATAL] unhandledRejection: ${reason?.stack ?? reason}`);
+  process.exit(1);
+});
+process.on('uncaughtException', (err) => {
+  console.log(`[FATAL] uncaughtException: ${err?.stack ?? err}`);
+  process.exit(1);
+});
 setInterval(() => console.log(`[heartbeat] alive, pid=${process.pid}, elapsed=${((Date.now() - startTime) / 60000).toFixed(1)}m`), 30_000);
 
 // ---- email extraction (inlined from backend/app scraped-csv.ts) ----
@@ -186,7 +201,7 @@ async function fetchPage(url, depth = 0) {
 /** Pass 1: plain fetch. Returns the contact info found plus whether the homepage looked like an empty JS shell (signal to try pass 2). */
 async function crawlBusiness(websiteUrl) {
   let base;
-  try { base = new URL(websiteUrl); } catch { return {}; }
+  try { base = new URL(websiteUrl); } catch { return { result: {}, shellDetected: false }; }
 
   const result = {};
   const visited = new Set();
@@ -503,8 +518,11 @@ async function main() {
 }
 
 main()
-  .then(() => console.log('[main] resolved normally'))
+  .then(() => {
+    console.log('[main] resolved normally');
+    process.exit(0);
+  })
   .catch((err) => {
     console.log(`[FATAL] main() rejected: ${err?.stack ?? err}`);
-    process.exitCode = 1;
+    process.exit(1);
   });
