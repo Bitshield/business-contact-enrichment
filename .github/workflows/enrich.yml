@@ -18,7 +18,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ['00','01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','17','18','19']
+        # Shards 00 and 17 were stuck around ~23% done for days (OOM/crash
+        # loop). Their ~1.8M remaining unprocessed rows have been pulled out
+        # and re-split into 20 much smaller shards (r00-r19, ~90K rows each
+        # vs. ~1.17M for the original 20) for far higher parallelism, so they
+        # finish in a fraction of the time instead of crawling through a
+        # shard-sized backlog alone. 00 and 17 themselves are dropped from
+        # the matrix -- left in, they'd just re-crawl the same remaining
+        # rows a second time in parallel with r00-r19, wasting runner slots
+        # (and risking the same crash loop) for no speed gain. Every other
+        # original shard stays (07 is already fully processed; the rest
+        # finished long ago) so their final safety-net commit still runs,
+        # but each now exits in seconds thanks to the early-exit above.
+        shard: ['01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16','18','19','r00','r01','r02','r03','r04','r05','r06','r07','r08','r09','r10','r11','r12','r13','r14','r15','r16','r17','r18','r19']
     steps:
       - uses: actions/checkout@v4
 
