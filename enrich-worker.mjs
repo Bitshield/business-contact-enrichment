@@ -26,6 +26,10 @@ const FETCH_TIMEOUT_MS = 12_000;
 const HEADLESS_TIMEOUT_MS = 20_000;
 const MAX_PAGES_PER_BUSINESS = 10;
 const HEADLESS_MAX_PAGES_PER_BUSINESS = 4;
+// Generous upper bound on one business's total processing time (up to 10
+// pages, each individually capped well under this) -- anything past this is
+// almost certainly hung, not legitimately slow.
+const PER_BUSINESS_TIMEOUT_MS = 180_000;
 // Safety-net cap on the pass-1 -> pass-2 handoff queue, independent of how
 // well the shell-detection heuristic performs on real data (see the
 // fastWorker loop below).
@@ -168,14 +172,35 @@ function looksLikeJsShell(html) {
 
 const META_REFRESH_PATTERN = /<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["']?[^"'>]*url=([^"'>\s]+)/i;
 
+// Caps worst-case regex/extraction time on a single page regardless of how
+// large or pathological it is.
+const MAX_HTML_LEN = 600_000;
+
 async function fetchOnce(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch(url, { signal: controller.signal, redirect: 'follow', headers: { 'User-Agent': USER_AGENT } });
-    if (!response.ok) return undefined;
-    const html = await response.text();
-    return { html, finalUrl: response.url || url };
+    // controller.abort() is supposed to bound this whole try block on its
+    // own, but an abort firing mid-body-read has historically been
+    // unreliable in some fetch/undici releases (the signal doesn't always
+    // propagate into an in-progress response.text() read) -- the same class
+    // of bug as puppeteer.launch() above, where an internal timeout
+    // mechanism can silently fail to fire. Racing the whole operation
+    // against an independent external timer (withTimeout, defined below --
+    // hoisted, so usable here) means a hang here can never block a worker
+    // forever even if that's exactly what turns out to be happening. This
+    // single await, 40-wide via fastWorker's concurrency, is the only one in
+    // the whole pass-1 path with no OTHER guard -- pass 1 never touches
+    // puppeteer, so it's the prime suspect for a stall that previously
+    // looked identical to the (separately fixed) puppeteer.launch() hang.
+    const page = await withTimeout((async () => {
+      const response = await fetch(url, { signal: controller.signal, redirect: 'follow', headers: { 'User-Agent': USER_AGENT } });
+      if (!response.ok) return undefined;
+      const html = await response.text();
+      return { html, finalUrl: response.url || url };
+    })(), FETCH_TIMEOUT_MS + 5_000, `fetch ${url}`);
+    if (!page) return undefined;
+    return page.html.length > MAX_HTML_LEN ? { ...page, html: page.html.slice(0, MAX_HTML_LEN) } : page;
   } catch {
     return undefined;
   } finally {
@@ -285,7 +310,11 @@ async function renderOnce(url) {
   let page;
   try {
     const browser = await getBrowser();
-    page = await browser.newPage();
+    // browser.newPage() and page.content() have no timeout of their own
+    // (unlike page.goto(), which takes one explicitly) -- same defense as
+    // fetchOnce above, in case the browser process itself is in a wedged
+    // state.
+    page = await withTimeout(browser.newPage(), BROWSER_LAUNCH_TIMEOUT_MS, 'browser.newPage()');
     await page.setUserAgent(USER_AGENT);
     await page.setRequestInterception(true);
     page.on('request', (req) => {
@@ -293,13 +322,17 @@ async function renderOnce(url) {
       if (['image', 'font', 'media'].includes(req.resourceType())) req.abort();
       else req.continue();
     });
-    await page.goto(url, { waitUntil: 'networkidle2', timeout: HEADLESS_TIMEOUT_MS });
-    const html = await page.content();
-    return { html, finalUrl: page.url() };
+    await withTimeout(
+      page.goto(url, { waitUntil: 'networkidle2', timeout: HEADLESS_TIMEOUT_MS }),
+      HEADLESS_TIMEOUT_MS + 10_000,
+      'page.goto()',
+    );
+    const html = await withTimeout(page.content(), 15_000, 'page.content()');
+    return { html: html.length > MAX_HTML_LEN ? html.slice(0, MAX_HTML_LEN) : html, finalUrl: page.url() };
   } catch {
     return undefined;
   } finally {
-    if (page) await page.close().catch(() => {});
+    if (page) await withTimeout(page.close(), 15_000, 'page.close()').catch(() => {});
   }
 }
 
@@ -458,7 +491,11 @@ async function main() {
       let info = {};
       let shellDetected = false;
       try {
-        const r = await crawlBusinessDeduped(website);
+        // Final backstop: every individual await inside crawlBusiness is
+        // already bounded above, but this catches anything still unbounded
+        // that hasn't been found yet -- one stuck candidate must never be
+        // able to wedge all 40 workers again the way 00/17/r00-r19 did.
+        const r = await withTimeout(crawlBusinessDeduped(website), PER_BUSINESS_TIMEOUT_MS, `crawlBusiness ${shortDomain(website)}`);
         info = r.result;
         shellDetected = r.shellDetected;
       } catch (err) {
