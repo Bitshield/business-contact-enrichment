@@ -244,11 +244,39 @@ async function crawlBusiness(websiteUrl) {
 
 // ---- pass 2: headless browser fallback, only for JS-shell sites ----
 
+// puppeteer.launch() itself had no timeout -- if it ever hangs instead of
+// resolving/rejecting (sandbox/resource issue on the runner, a zombie
+// Chromium holding a lock, etc.), every headless worker awaiting
+// getBrowser() blocks forever with it, and since that's a plain await (not
+// a per-request fetch/goto call, which already have their own timeouts
+// above), nothing in this file would ever notice or recover -- the process
+// just sits there past its TIME_BUDGET_MS with no new output, looking
+// exactly like a hang from the outside (confirmed: this is the one unguarded
+// wait left in the whole crawl path). Racing it against a hard timeout turns
+// that into an ordinary rejection, which renderOnce()'s existing try/catch
+// below already handles like any other failed render.
+const BROWSER_LAUNCH_TIMEOUT_MS = 30_000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 let browserPromise;
 function getBrowser() {
-  browserPromise ??= puppeteer.launch({
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+  browserPromise ??= withTimeout(
+    puppeteer.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+    }),
+    BROWSER_LAUNCH_TIMEOUT_MS,
+    'puppeteer.launch()',
+  ).catch((err) => {
+    browserPromise = undefined; // don't cache a rejected launch forever -- let the next call retry
+    throw err;
   });
   return browserPromise;
 }
@@ -401,12 +429,18 @@ async function main() {
   let shellsQueued = 0, shellsRecovered = 0;
   const t0 = Date.now();
   const needsHeadless = [];
+  // Set only when the input CSV itself ran out (every row either processed
+  // this run or already in alreadyDone) -- as opposed to nextCandidate()
+  // returning undefined because the time budget ran out, which leaves this
+  // false. This is the one reliable signal that there's truly nothing left
+  // in this shard, as opposed to just nothing left in THIS 35-minute cycle.
+  let inputExhausted = false;
 
   async function nextCandidate() {
     while (true) {
       if (timeLeft() <= 0) return undefined;
       const { value: line, done } = await iterator.next();
-      if (done) return undefined;
+      if (done) { inputExhausted = true; return undefined; }
       if (!headerSkipped) { headerSkipped = true; continue; }
       if (!line) continue;
       const [fsqPlaceId, website] = parseCsvLine(line);
@@ -515,12 +549,21 @@ async function main() {
   if (browserPromise) await (await browserPromise).close().catch(() => {});
   out.end();
   console.log(`DONE: processed=${processed} emailsFound=${emailsFound} phonesFound=${phonesFound} socialsFound=${socialsFound} shellsQueued=${shellsQueued} shellsRecovered=${shellsRecovered} errors=${errors}`);
+  return inputExhausted;
 }
 
+// Exit code 42 (vs. the ordinary 0) tells the workflow's restart loop this
+// shard is actually fully done, not just out of time for this cycle -- see
+// enrich.yml, which `break`s on it instead of burning its remaining budget
+// re-reading an already-finished shard every ~35 minutes until the job's
+// own 355-minute timeout (confirmed live: shards 03/05/19 etc. kept doing
+// exactly that for days after they'd already finished).
+const SHARD_COMPLETE_EXIT_CODE = 42;
+
 main()
-  .then(() => {
-    console.log('[main] resolved normally');
-    process.exit(0);
+  .then((shardComplete) => {
+    console.log('[main] resolved normally' + (shardComplete ? ' (shard fully processed)' : ''));
+    process.exit(shardComplete ? SHARD_COMPLETE_EXIT_CODE : 0);
   })
   .catch((err) => {
     console.log(`[FATAL] main() rejected: ${err?.stack ?? err}`);

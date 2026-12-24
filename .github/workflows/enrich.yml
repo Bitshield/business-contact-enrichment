@@ -71,6 +71,18 @@ jobs:
             node enrich-worker.mjs && code=0 || code=$?
             echo "enrich-worker.mjs exited with code $code -- committing progress"
             bash commit-and-push.sh "${{ matrix.shard }}" "Update shard ${{ matrix.shard }} results" || true
+
+            # exit code 42 = enrich-worker.mjs ran the input CSV all the way
+            # to the end, not just out of time for this cycle -- shard
+            # ${{ matrix.shard }} is actually fully processed, so stop
+            # re-running it every ~35 minutes for the rest of this job's
+            # 355-minute budget (confirmed live: several already-finished
+            # shards kept doing exactly that for days, each cycle just
+            # re-confirming "nothing left" in a couple of seconds).
+            if [ "$code" = "42" ]; then
+              echo "Shard ${{ matrix.shard }} fully processed -- stopping restart loop early."
+              break
+            fi
           done
 
       - name: Final safety-net commit
