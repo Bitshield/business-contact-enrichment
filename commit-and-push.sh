@@ -26,9 +26,16 @@ FILE="results/shard_${SHARD}.csv"
 
 [ -f "$FILE" ] || { echo "no $FILE on disk -- nothing to commit"; exit 0; }
 
-# Nothing to do if this file has no local changes at all (neither staged
-# nor unstaged) relative to what HEAD already has.
-if git diff --quiet -- "$FILE" && git diff --cached --quiet -- "$FILE"; then
+# Nothing to do if this file has no local changes at all. `git diff` only
+# compares TRACKED files -- for a brand-new shard whose output file has
+# never been committed before, both `git diff` checks report clean even
+# though the file is full of real data, since there's no tracked baseline
+# to diff against yet. That silently discarded every single cycle's
+# progress for every new shard (confirmed live: r00-r19, each processing
+# thousands of rows per cycle with real emails/phones found, never
+# committing a single byte). `git status --porcelain` correctly reports
+# untracked files too, so it's the one check that's actually correct here.
+if [ -z "$(git status --porcelain -- "$FILE")" ]; then
   echo "no local changes to $FILE this cycle"
   exit 0
 fi
