@@ -454,6 +454,22 @@ async function main() {
   const out = fs.createWriteStream(OUTPUT_FILE, { flags: 'a' });
   if (outFresh) out.write(OUTPUT_HEADER + '\n');
 
+  // Absolute last-resort watchdog: every hang found so far
+  // (puppeteer.launch(), then fetch/AbortController) turned out to be a
+  // DIFFERENT unguarded spot each time, and pass 2's own per-business cost
+  // (up to ~6min worst case across newPage/goto/content/close, serialized
+  // HEADLESS_CONCURRENCY-wide over however many sites got queued) isn't
+  // tightly bounded against TIME_BUDGET_MS the way pass 1 is. Rather than
+  // keep whack-a-moling the next one, this guarantees the process exits --
+  // and therefore gets a chance to commit whatever's already been written
+  // -- no matter what turns out to be stuck, known or not-yet-discovered.
+  const HARD_DEADLINE_MS = TIME_BUDGET_MS + 10 * 60_000;
+  setTimeout(() => {
+    console.log(`[WATCHDOG] hard deadline (${(HARD_DEADLINE_MS / 60000).toFixed(0)}m) exceeded -- forcing exit so this cycle's progress still gets committed`);
+    out.end(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5_000);
+  }, HARD_DEADLINE_MS);
+
   const input = readline.createInterface({ input: fs.createReadStream(SHARD_FILE), crlfDelay: Infinity });
   const iterator = input[Symbol.asyncIterator]();
   let headerSkipped = false;
